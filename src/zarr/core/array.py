@@ -77,6 +77,7 @@ from zarr.core.indexing import (
     AsyncOIndex,
     AsyncVIndex,
     BasicIndexer,
+    HaloIndexer,
     BasicSelection,
     BlockIndex,
     BlockIndexer,
@@ -1534,7 +1535,7 @@ class AsyncArray(Generic[T_ArrayMetadata]):
                         out_selection,
                         is_complete_chunk,
                     )
-                    for chunk_coords, chunk_selection, out_selection, is_complete_chunk in indexer
+                    for chunk_coords, chunk_selection, out_selection, is_complete_chunk, paddings in indexer
                 ],
                 out_buffer,
                 drop_axes=indexer.drop_axes,
@@ -1697,8 +1698,9 @@ class AsyncArray(Generic[T_ArrayMetadata]):
                     chunk_selection,
                     out_selection,
                     is_complete_chunk,
+                    paddings
                 )
-                for chunk_coords, chunk_selection, out_selection, is_complete_chunk in indexer
+                for chunk_coords, chunk_selection, out_selection, is_complete_chunk, paddings in indexer
             ],
             value_buffer,
             drop_axes=indexer.drop_axes,
@@ -2929,6 +2931,7 @@ class Array:
         out: NDBuffer | None = None,
         prototype: BufferPrototype | None = None,
         fields: Fields | None = None,
+        halo: int | None = None
     ) -> NDArrayLikeOrScalar:
         """Retrieve data for an item or region of the array.
 
@@ -3044,14 +3047,25 @@ class Array:
 
         if prototype is None:
             prototype = default_buffer_prototype()
-        return sync(
-            self._async_array._get_selection(
-                BasicIndexer(selection, self.shape, self.metadata.chunk_grid),
-                out=out,
-                fields=fields,
-                prototype=prototype,
+
+        if halo is not None:
+            return sync(
+                self._async_array._get_selection(
+                    HaloIndexer(selection, self.shape, self.metadata.chunk_grid, halo),
+                    out=out,
+                    fields=fields,
+                    prototype=prototype,
+                )
             )
-        )
+        else:
+            return sync(
+                self._async_array._get_selection(
+                    BasicIndexer(selection, self.shape, self.metadata.chunk_grid),
+                    out=out,
+                    fields=fields,
+                    prototype=prototype,
+                )
+            )
 
     def set_basic_selection(
         self,
@@ -3153,6 +3167,7 @@ class Array:
         """
         if prototype is None:
             prototype = default_buffer_prototype()
+        print('wpqeppqwe')
         indexer = BasicIndexer(selection, self.shape, self.metadata.chunk_grid)
         sync(self._async_array._set_selection(indexer, value, fields=fields, prototype=prototype))
 
@@ -3162,7 +3177,8 @@ class Array:
         *,
         out: NDBuffer | None = None,
         fields: Fields | None = None,
-        prototype: BufferPrototype | None = None,
+        prototype: BufferPrototype | None = None, 
+        halo: int = 0
     ) -> NDArrayLikeOrScalar:
         """Retrieve data by making a selection for each dimension of the array. For
         example, if an array has 2 dimensions, allows selecting specific rows and/or
@@ -4510,6 +4526,7 @@ async def init_array(
     dtype: ZDTypeLike,
     chunks: tuple[int, ...] | Literal["auto"] = "auto",
     shards: ShardsLike | None = None,
+    halo: int = 0,
     filters: FiltersLike = "auto",
     compressors: CompressorsLike = "auto",
     serializer: SerializerLike = "auto",
@@ -4726,6 +4743,7 @@ async def create_array(
     data: np.ndarray[Any, np.dtype[Any]] | None = None,
     chunks: tuple[int, ...] | Literal["auto"] = "auto",
     shards: ShardsLike | None = None,
+    halo: int = 0,
     filters: FiltersLike = "auto",
     compressors: CompressorsLike = "auto",
     serializer: SerializerLike = "auto",
@@ -4893,6 +4911,7 @@ async def create_array(
             dtype=dtype_parsed,
             chunks=chunks,
             shards=shards,
+            halo=halo,
             filters=filters,
             compressors=compressors,
             serializer=serializer,

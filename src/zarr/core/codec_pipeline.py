@@ -323,13 +323,14 @@ class BatchedCodecPipeline(CodecPipeline):
             return chunk_value
         if existing_chunk_array is None:
             chunk_array = chunk_spec.prototype.nd_buffer.create(
-                shape=chunk_spec.shape,
+                shape=chunk_value.shape, # yeah I know it's dumb
                 dtype=chunk_spec.dtype.to_native_dtype(),
                 order=chunk_spec.order,
                 fill_value=fill_value_or_default(chunk_spec),
             )
         else:
             chunk_array = existing_chunk_array.copy()  # make a writable copy
+        print(chunk_array, chunk_selection, existing_chunk_array, '\n\n')
         chunk_array[chunk_selection] = chunk_value
         return chunk_array
 
@@ -372,7 +373,7 @@ class BatchedCodecPipeline(CodecPipeline):
                         None if is_complete_chunk else byte_setter,
                         chunk_spec.prototype,
                     )
-                    for byte_setter, chunk_spec, chunk_selection, _, is_complete_chunk in batch_info
+                    for byte_setter, chunk_spec, chunk_selection, _, is_complete_chunk, paddings in batch_info
                 ],
                 _read_key,
                 config.get("async.concurrency"),
@@ -402,6 +403,7 @@ class BatchedCodecPipeline(CodecPipeline):
                     chunk_selection,
                     out_selection,
                     is_complete_chunk,
+                    paddings
                 ) in zip(chunk_array_decoded, batch_info, strict=False)
             ]
             chunk_array_batch: list[NDBuffer | None] = []

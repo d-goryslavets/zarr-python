@@ -389,6 +389,33 @@ class IntDimIndexer:
         is_complete_chunk = self.dim_chunk_len == 1
         yield ChunkDimProjection(dim_chunk_ix, dim_chunk_sel, dim_out_sel, is_complete_chunk)
 
+@dataclass(frozen=True)
+class HaloIntDimIndexer:
+    dim_sel: int
+    dim_len: int
+    dim_chunk_len: int
+    halo: int
+    nitems: int = 1
+
+    def __init__(self, dim_sel: int, dim_len: int, dim_chunk_len: int, halo: int) -> None:
+        object.__setattr__(self, "dim_sel", normalize_integer_selection(dim_sel, dim_len))
+        object.__setattr__(self, "dim_len", dim_len)
+        object.__setattr__(self, "dim_chunk_len", dim_chunk_len + halo)
+        object.__setattr__(self, "halo", halo)
+
+    def __iter__(self) -> Iterator[ChunkDimProjection]:
+        self.dim_sel_halo = self.dim_sel - self.halo
+        self.dim_sel_halo = self.dim_sel_halo if self.dim_sel_halo > 0 else 0
+
+        dim_chunk_ix = self.dim_sel_halo // self.dim_chunk_len
+        dim_offset = dim_chunk_ix * self.dim_chunk_len
+
+        dim_chunk_sel = self.dim_sel - dim_offset + self.halo
+        dim_out_sel = None
+        is_complete_chunk = self.dim_chunk_len == 1
+
+        yield ChunkDimProjection(dim_chunk_ix, dim_chunk_sel, dim_out_sel, is_complete_chunk)
+
 
 @dataclass(frozen=True)
 class SliceDimIndexer:
@@ -545,6 +572,7 @@ class ChunkProjection(NamedTuple):
     chunk_selection: tuple[Selector, ...] | npt.NDArray[np.intp]
     out_selection: tuple[Selector, ...] | npt.NDArray[np.intp] | slice
     is_complete_chunk: bool
+    paddings: tuple[int, int] | None = None
 
 
 def is_slice(s: Any) -> TypeGuard[slice]:
@@ -573,6 +601,7 @@ def is_basic_selection(selection: Any) -> TypeGuard[BasicSelection]:
 class BasicIndexer(Indexer):
     dim_indexers: list[IntDimIndexer | SliceDimIndexer]
     shape: tuple[int, ...]
+    halo: int
     drop_axes: tuple[int, ...]
 
     def __init__(
@@ -580,6 +609,7 @@ class BasicIndexer(Indexer):
         selection: BasicSelection,
         shape: tuple[int, ...],
         chunk_grid: ChunkGrid,
+        halo: int = 0
     ) -> None:
         chunk_shape = get_chunk_shape(chunk_grid)
         # handle ellipsis
@@ -606,10 +636,67 @@ class BasicIndexer(Indexer):
             dim_indexers.append(dim_indexer)
 
         object.__setattr__(self, "dim_indexers", dim_indexers)
+        object.__setattr__(self, "halo", halo)
         object.__setattr__(
             self,
             "shape",
             tuple(s.nitems for s in self.dim_indexers if not isinstance(s, IntDimIndexer)),
+        )
+        object.__setattr__(self, "drop_axes", ())
+
+    def __iter__(self) -> Iterator[ChunkProjection]:
+        for dim_projections in itertools.product(*self.dim_indexers):
+            chunk_coords = tuple(p.dim_chunk_ix for p in dim_projections)
+            chunk_selection = tuple(p.dim_chunk_sel for p in dim_projections)
+            out_selection = tuple(
+                p.dim_out_sel + self.halo for p in dim_projections if p.dim_out_sel is not None
+            )
+            is_complete_chunk = all(p.is_complete_chunk for p in dim_projections)
+            yield ChunkProjection(chunk_coords, chunk_selection, out_selection, is_complete_chunk)
+
+
+@dataclass(frozen=True)
+class HaloIndexer(Indexer):
+    dim_indexers: list[IntDimIndexer | SliceDimIndexer]
+    shape: tuple[int, ...]
+    drop_axes: tuple[int, ...]
+
+    def __init__(
+        self,
+        selection: BasicSelection,
+        shape: tuple[int, ...],
+        chunk_grid: ChunkGrid,
+        halo: int,
+    ) -> None:
+        chunk_shape = get_chunk_shape(chunk_grid)
+        # handle ellipsis
+        selection_normalized = replace_ellipsis(selection, shape)
+
+        # setup per-dimension indexers
+        dim_indexers: list[HaloIntDimIndexer] = []
+        for dim_sel, dim_len, dim_chunk_len in zip(
+            selection_normalized, shape, chunk_shape, strict=True
+        ):
+            dim_indexer: HaloIntDimIndexer
+            if is_integer(dim_sel):
+                dim_indexer = HaloIntDimIndexer(dim_sel, dim_len, dim_chunk_len, halo)
+
+            # elif is_slice(dim_sel):
+            #     dim_indexer = HaloSliceDimIndexer(dim_sel, dim_len, dim_chunk_len, halo)
+
+            else:
+                raise IndexError(
+                    "unsupported selection item for basic indexing; "
+                    f"expected integer or slice, got {type(dim_sel)!r}"
+                )
+
+            dim_indexers.append(dim_indexer)
+
+        object.__setattr__(self, "dim_indexers", dim_indexers)
+        object.__setattr__(
+            self,
+            "shape",
+            tuple(s.nitems for s in self.dim_indexers if not isinstance(s, HaloIntDimIndexer)),
         )
         object.__setattr__(self, "drop_axes", ())
 
@@ -890,11 +977,12 @@ def oindex_set(a: npt.NDArray[Any], selection: Selection, value: Any) -> None:
 class OrthogonalIndexer(Indexer):
     dim_indexers: list[IntDimIndexer | SliceDimIndexer | IntArrayDimIndexer | BoolArrayDimIndexer]
     shape: tuple[int, ...]
+    halo: int
     chunk_shape: tuple[int, ...]
     is_advanced: bool
     drop_axes: tuple[int, ...]
 
-    def __init__(self, selection: Selection, shape: tuple[int, ...], chunk_grid: ChunkGrid) -> None:
+    def __init__(self, selection: Selection, shape: tuple[int, ...], chunk_grid: ChunkGrid, halo: int = 10) -> None:
         chunk_shape = get_chunk_shape(chunk_grid)
 
         # handle ellipsis
@@ -943,6 +1031,7 @@ class OrthogonalIndexer(Indexer):
 
         object.__setattr__(self, "dim_indexers", dim_indexers)
         object.__setattr__(self, "shape", shape)
+        object.__setattr__(self, "halo", halo)
         object.__setattr__(self, "chunk_shape", chunk_shape)
         object.__setattr__(self, "is_advanced", is_advanced)
         object.__setattr__(self, "drop_axes", drop_axes)
@@ -950,12 +1039,35 @@ class OrthogonalIndexer(Indexer):
     def __iter__(self) -> Iterator[ChunkProjection]:
         for dim_projections in itertools.product(*self.dim_indexers):
             chunk_coords = tuple(p.dim_chunk_ix for p in dim_projections)
-            chunk_selection: tuple[Selector, ...] | npt.NDArray[Any] = tuple(
-                p.dim_chunk_sel for p in dim_projections
-            )
-            out_selection: tuple[Selector, ...] | npt.NDArray[Any] = tuple(
-                p.dim_out_sel for p in dim_projections if p.dim_out_sel is not None
-            )
+
+            chunk_selection: npt.NDArray[Any]  = []
+            out_selection: npt.NDArray[Any]  = []
+            paddings = []
+
+            for dim_idx, p in enumerate(dim_projections):
+                # determine chunk selection based on out selection
+                # e.g. out selection goes beyond the image shape
+
+                selection_start = max(p.dim_out_sel.start - self.halo, 0)
+                padding_start = 0 if selection_start == 0 else self.halo
+
+                selection_stop = min(p.dim_out_sel.stop + self.halo, self.shape[dim_idx])
+                padding_stop = self.halo if selection_stop < self.shape[dim_idx] else self.shape[dim_idx] - selection_stop
+
+                if p.dim_out_sel is not None:
+                    out_selection.append(slice(selection_start, selection_stop, p.dim_out_sel.step))
+
+                chunk_sel_start = p.dim_chunk_sel.start
+                chunk_sel_stop = selection_stop - selection_start
+
+                paddings.append(tuple([padding_start, padding_stop]))
+                
+
+                chunk_selection.append(slice(chunk_sel_start, chunk_sel_stop, p.dim_chunk_sel.step))
+
+            chunk_selection = tuple(chunk_selection)
+            out_selection = tuple(out_selection)
+            paddings = tuple(paddings)
 
             # handle advanced indexing arrays orthogonally
             if self.is_advanced:
@@ -969,8 +1081,8 @@ class OrthogonalIndexer(Indexer):
                 if not is_basic_selection(out_selection):
                     out_selection = ix_(out_selection, self.shape)
 
-            is_complete_chunk = all(p.is_complete_chunk for p in dim_projections)
-            yield ChunkProjection(chunk_coords, chunk_selection, out_selection, is_complete_chunk)
+            is_complete_chunk = all(p.is_complete_chunk for p in dim_projections)        
+            yield ChunkProjection(chunk_coords, chunk_selection, out_selection, is_complete_chunk, paddings)
 
 
 @dataclass(frozen=True)
